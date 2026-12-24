@@ -1,0 +1,1273 @@
+name: Build DLL
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path src, src/core, src/game, src/features, exterior | Out-Null
+
+          Set-Content -Path "CMakeLists.txt" -Encoding UTF8 -Value @'
+          cmake_minimum_required(VERSION 3.20)
+          project(gta5_rmp_cheat LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          add_compile_definitions(NOMINMAX)
+
+          set(IMGUI_DIR "exterior/imgui")
+          set(MINHOOK_DIR "exterior/minhook")
+
+          add_library(imgui STATIC
+              ${IMGUI_DIR}/imgui.cpp
+              ${IMGUI_DIR}/imgui_draw.cpp
+              ${IMGUI_DIR}/imgui_tables.cpp
+              ${IMGUI_DIR}/imgui_widgets.cpp
+              ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
+              ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
+          )
+          target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+
+          add_library(minhook STATIC
+              ${MINHOOK_DIR}/src/buffer.c
+              ${MINHOOK_DIR}/src/hook.c
+              ${MINHOOK_DIR}/src/trampoline.c
+              ${MINHOOK_DIR}/src/hde/hde64.c
+          )
+          target_include_directories(minhook PUBLIC ${MINHOOK_DIR}/include)
+
+          add_library(gta5_rmp_cheat SHARED src/dllmain.cpp)
+          target_include_directories(gta5_rmp_cheat PRIVATE src)
+          target_link_libraries(gta5_rmp_cheat PRIVATE imgui minhook d3d11 dxgi d3dcompiler user32 gdi32)
+          target_compile_options(gta5_rmp_cheat PRIVATE /permissive- /W3 /DNOMINMAX)
+          set_target_properties(gta5_rmp_cheat PROPERTIES PREFIX "" OUTPUT_NAME "gta5rmp_cheat")
+          '@
+
+          Set-Content -Path "src/dllmain.cpp" -Encoding UTF8 -Value @'
+          #include <windows.h>
+          #include <cstdlib>
+          #include "core/memory.hpp"
+          #include "core/offsets.hpp"
+          #include "core/config.hpp"
+          #include "game/sdk.hpp"
+          #include "core/render.hpp"
+
+          namespace {
+
+          DWORD WINAPI main_thread(LPVOID) {
+              srand(static_cast<unsigned>(GetTickCount()));
+              game::init();
+              render::init();
+              return 0;
+          }
+
+          }
+
+          BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+              if (reason == DLL_PROCESS_ATTACH) {
+                  DisableThreadLibraryCalls(module);
+                  HANDLE t = CreateThread(nullptr, 0, main_thread, nullptr, 0, nullptr);
+                  if (t) CloseHandle(t);
+              }
+              return TRUE;
+          }
+          '@
+
+          Set-Content -Path "src/core/memory.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+          #include <windows.h>
+          #include <cstdint>
+          #include <cstddef>
+
+          namespace mem {
+
+          template <typename T>
+          inline T read(uintptr_t addr) {
+              T out{};
+              if (!addr) return out;
+              SIZE_T got = 0;
+              if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), &out, sizeof(T), &got)) return T{};
+              return out;
+          }
+
+          inline bool read_raw(uintptr_t addr, void* out, size_t size) {
+              if (!addr || !out || !size) return false;
+              SIZE_T got = 0;
+              return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), out, size, &got) && got == size;
+          }
+
+          template <typename T>
+          inline bool write(uintptr_t addr, const T& value) {
+              if (!addr) return false;
+              SIZE_T put = 0;
+              return WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<LPVOID>(addr), const_cast<T*>(&value), sizeof(T), &put) && put == sizeof(T);
+          }
+
+          inline bool valid(uintptr_t addr) {
+              if (addr < 0x10000) return false;
+              MEMORY_BASIC_INFORMATION mbi{};
+              if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) return false;
+              if (mbi.State != MEM_COMMIT) return false;
+              if (mbi.Protect & PAGE_NOACCESS) return false;
+              if (mbi.Protect & PAGE_GUARD) return false;
+              return true;
+          }
+
+          }
+          '@
+
+          Set-Content -Path "src/core/offsets.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+          #include <windows.h>
+          #include <cstdint>
+          #include <cstdlib>
+          #include <string>
+          #include <fstream>
+          #include <cctype>
+
+          namespace off {
+
+          constexpr uintptr_t UNSET = 0;
+
+          // world-relative (base = world ptr)
+          inline uintptr_t world_ptr          = UNSET;
+          inline uintptr_t world_local_player = UNSET;
+          inline uintptr_t world_player_list  = UNSET;
+          inline uintptr_t world_player_count = UNSET;
+          inline uintptr_t world_view_matrix  = UNSET;
+
+          // ped-relative (base = ped ptr)
+          inline uintptr_t ped_position       = UNSET;
+          inline uintptr_t ped_velocity       = UNSET;
+          inline uintptr_t ped_health         = UNSET;
+          inline uintptr_t ped_bone_array     = UNSET;
+          inline uintptr_t ped_team           = UNSET;
+          inline uintptr_t local_ped_ctrl     = UNSET;
+
+          // absolute addresses in module
+          inline uintptr_t camera_aim_angle   = UNSET;
+          inline uintptr_t camera_position    = UNSET;
+
+          // bone indices (0 = root), -1 = not resolved
+          inline int bone_head   = -1;
+          inline int bone_chest  = -1;
+          inline int bone_pelvis = -1;
+          inline int bone_foot_l = -1;
+
+          inline std::string g_status = "offsets not loaded";
+
+          inline bool ready() {
+              return world_ptr != UNSET;
+          }
+
+          inline bool esp_ready() {
+              return world_ptr != UNSET &&
+                     world_local_player != UNSET &&
+                     world_player_list != UNSET &&
+                     world_view_matrix != UNSET &&
+                     ped_position != UNSET &&
+                     ped_health != UNSET;
+          }
+
+          inline bool aim_ready() {
+              return esp_ready() &&
+                     ped_bone_array != UNSET &&
+                     camera_aim_angle != UNSET &&
+                     camera_position != UNSET &&
+                     bone_head >= 0;
+          }
+
+          inline bool fly_ready() {
+              return world_ptr != UNSET &&
+                     world_local_player != UNSET &&
+                     ped_position != UNSET &&
+                     ped_velocity != UNSET;
+          }
+
+          inline uintptr_t module_base() {
+              static uintptr_t base = 0;
+              if (!base) base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+              return base;
+          }
+
+          inline void reset_all() {
+              world_ptr = UNSET;
+              world_local_player = UNSET;
+              world_player_list = UNSET;
+              world_player_count = UNSET;
+              world_view_matrix = UNSET;
+              ped_position = UNSET;
+              ped_velocity = UNSET;
+              ped_health = UNSET;
+              ped_bone_array = UNSET;
+              ped_team = UNSET;
+              local_ped_ctrl = UNSET;
+              camera_aim_angle = UNSET;
+              camera_position = UNSET;
+              bone_head = -1;
+              bone_chest = -1;
+              bone_pelvis = -1;
+              bone_foot_l = -1;
+          }
+
+          inline std::string trim(const std::string& s) {
+              size_t a = 0;
+              while (a < s.size() && isspace(static_cast<unsigned char>(s[a]))) ++a;
+              size_t b = s.size();
+              while (b > a && isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+              return s.substr(a, b - a);
+          }
+
+          inline uintptr_t parse_num(const std::string& v) {
+              return static_cast<uintptr_t>(strtoull(v.c_str(), nullptr, 0));
+          }
+
+          inline bool set_field(const std::string& k, const std::string& v) {
+              if (k == "bone_head")   { bone_head   = static_cast<int>(strtol(v.c_str(), nullptr, 0)); return true; }
+              if (k == "bone_chest")  { bone_chest  = static_cast<int>(strtol(v.c_str(), nullptr, 0)); return true; }
+              if (k == "bone_pelvis") { bone_pelvis = static_cast<int>(strtol(v.c_str(), nullptr, 0)); return true; }
+              if (k == "bone_foot_l") { bone_foot_l = static_cast<int>(strtol(v.c_str(), nullptr, 0)); return true; }
+
+              const uintptr_t n = parse_num(v);
+              if (n == 0) {
+                  if (k == "world_ptr" || k == "world_local_player" || k == "world_player_list" ||
+                      k == "world_player_count" || k == "world_view_matrix" || k == "ped_position" ||
+                      k == "ped_velocity" || k == "ped_health" || k == "ped_bone_array" ||
+                      k == "ped_team" || k == "local_ped_ctrl" || k == "camera_aim_angle" ||
+                      k == "camera_position") return true;
+                  return false;
+              }
+
+              if (k == "world_ptr")          { world_ptr = n; return true; }
+              if (k == "world_local_player") { world_local_player = n; return true; }
+              if (k == "world_player_list")  { world_player_list = n; return true; }
+              if (k == "world_player_count") { world_player_count = n; return true; }
+              if (k == "world_view_matrix")  { world_view_matrix = n; return true; }
+              if (k == "ped_position")       { ped_position = n; return true; }
+              if (k == "ped_velocity")       { ped_velocity = n; return true; }
+              if (k == "ped_health")         { ped_health = n; return true; }
+              if (k == "ped_bone_array")     { ped_bone_array = n; return true; }
+              if (k == "ped_team")           { ped_team = n; return true; }
+              if (k == "local_ped_ctrl")     { local_ped_ctrl = n; return true; }
+              if (k == "camera_aim_angle")   { camera_aim_angle = n; return true; }
+              if (k == "camera_position")    { camera_position = n; return true; }
+              return false;
+          }
+
+          inline void apply_base() {
+              const uintptr_t b = module_base();
+              if (world_ptr)        world_ptr += b;
+              if (camera_aim_angle) camera_aim_angle += b;
+              if (camera_position)  camera_position += b;
+          }
+
+          inline bool load_file() {
+              reset_all();
+
+              wchar_t path[MAX_PATH]{};
+              HMODULE self = nullptr;
+              GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 reinterpret_cast<LPCWSTR>(&module_base), &self);
+              GetModuleFileNameW(self, path, MAX_PATH);
+
+              std::wstring full(path);
+              const size_t pos = full.find_last_of(L"\\/");
+              full = (pos == std::wstring::npos ? std::wstring() : full.substr(0, pos + 1)) + L"offsets.txt";
+
+              std::ifstream f(full);
+              if (!f.is_open()) {
+                  g_status = "offsets.txt NOT FOUND next to dll";
+                  return false;
+              }
+
+              std::string line;
+              int used = 0;
+              while (std::getline(f, line)) {
+                  std::string s = trim(line);
+                  if (s.empty() || s[0] == '#' || s[0] == ';') continue;
+                  const size_t eq = s.find('=');
+                  if (eq == std::string::npos) continue;
+                  const std::string k = trim(s.substr(0, eq));
+                  const std::string v = trim(s.substr(eq + 1));
+                  if (set_field(k, v) && parse_num(v) != 0) ++used;
+              }
+
+              apply_base();
+              g_status = "loaded " + std::to_string(used) + " values";
+              return used > 0;
+          }
+
+          }
+          '@
+
+          Set-Content -Path "src/core/config.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+
+          namespace cfg {
+
+          struct Esp {
+              bool enabled = false;
+              bool boxes = true;
+              bool health = true;
+              bool distance = true;
+              bool names = false;
+              bool bones = false;
+              float max_dist = 400.f;
+              float color[4] = { 1.0f, 0.2f, 0.25f, 1.0f };
+              bool team_visible = true;
+              float team_color[4] = { 0.3f, 0.85f, 1.0f, 1.0f };
+          };
+
+          struct Aim {
+              bool enabled = false;
+              bool silent = false;
+              int bone = 0;            // 0 head, 1 chest, 2 legs, 3 nearest to crosshair
+              int target_mode = 0;     // 0 closest to crosshair, 1 closest to player
+              float fov = 90.f;
+              int hit_chance = 100;    // 1..100
+              float smoothness = 6.f;
+              bool visible_only = false;
+              int key = 0x02;          // RMB
+          };
+
+          struct Fly {
+              bool enabled = false;
+              float speed = 25.f;
+              float vertical = 15.f;
+              int key = 0x06;          // Mouse5 (XBUTTON2)
+          };
+
+          struct Clicker {
+              bool enabled = false;
+              int cps = 10;
+              int key = 0x05;          // Mouse4 (XBUTTON1)
+              bool only_when_focused = true;
+          };
+
+          inline Esp esp;
+          inline Aim aim;
+          inline Fly fly;
+          inline Clicker clicker;
+
+          }
+          '@
+
+          Set-Content -Path "src/game/sdk.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+          #include <windows.h>
+          #include <cmath>
+          #include <vector>
+          #include "../core/memory.hpp"
+          #include "../core/offsets.hpp"
+
+          namespace game {
+
+          struct Vec3 { float x, y, z; };
+          struct Vec2 { float x, y; };
+
+          struct Player {
+              uintptr_t ped = 0;
+              Vec3 pos{};
+              Vec3 bone_ws[3]{};
+              float health = 0.f;
+              int team = 0;
+          };
+
+          struct Debug {
+              uintptr_t module_base = 0;
+              uintptr_t world_ptr_addr = 0;
+              uintptr_t world_val = 0;
+              uintptr_t local_ped = 0;
+              uintptr_t list = 0;
+              int count = 0;
+              bool world_ok = false;
+              bool vm_ok = false;
+          };
+
+          struct State {
+              float view_matrix[16]{};
+              Vec3 camera_pos{};
+              Vec3 camera_aim{};
+              Player local{};
+              std::vector<Player> players;
+              float screen_w = 1920.f;
+              float screen_h = 1080.f;
+          };
+
+          inline State state;
+          inline Debug dbg;
+
+          inline void refresh_screen_size() {
+              HWND hwnd = GetForegroundWindow();
+              RECT rc{};
+              if (hwnd && GetClientRect(hwnd, &rc)) {
+                  float w = static_cast<float>(rc.right - rc.left);
+                  float h = static_cast<float>(rc.bottom - rc.top);
+                  if (w > 0.f && h > 0.f) {
+                      state.screen_w = w;
+                      state.screen_h = h;
+                  }
+              }
+          }
+
+          inline Vec3 bone_world(uintptr_t ped, int bone) {
+              if (!ped || off::ped_bone_array == off::UNSET || bone < 0) return Vec3{};
+              uintptr_t arr = mem::read<uintptr_t>(ped + off::ped_bone_array);
+              if (!mem::valid(arr)) return Vec3{};
+              uintptr_t mtx = mem::read<uintptr_t>(arr + static_cast<uintptr_t>(bone) * 8);
+              if (!mem::valid(mtx)) return Vec3{};
+              Vec3 v{};
+              mem::read_raw(mtx + 0x30, &v, sizeof(v));
+              return v;
+          }
+
+          inline bool world_to_screen(const Vec3& p, Vec2& out, float sw, float sh) {
+              const float* m = state.view_matrix;
+              float cx = p.x * m[0] + p.y * m[4] + p.z * m[8]  + m[12];
+              float cy = p.x * m[1] + p.y * m[5] + p.z * m[9]  + m[13];
+              float cw = p.x * m[3] + p.y * m[7] + p.z * m[11] + m[15];
+              if (cw < 0.1f) return false;
+              float hw = sw * 0.5f;
+              float hh = sh * 0.5f;
+              out.x = hw * (1.0f + cx / cw);
+              out.y = hh * (1.0f - cy / cw);
+              return true;
+          }
+
+          inline Player read_player(uintptr_t ped) {
+              Player p{};
+              p.ped = ped;
+              if (off::ped_position != off::UNSET) mem::read_raw(ped + off::ped_position, &p.pos, sizeof(Vec3));
+              if (off::ped_health != off::UNSET)   p.health = mem::read<float>(ped + off::ped_health);
+              if (off::ped_team != off::UNSET)     p.team = mem::read<int>(ped + off::ped_team);
+              p.bone_ws[0] = bone_world(ped, off::bone_head);
+              p.bone_ws[1] = bone_world(ped, off::bone_chest);
+              p.bone_ws[2] = bone_world(ped, off::bone_pelvis);
+              return p;
+          }
+
+          inline bool ready() {
+              return off::ready();
+          }
+
+          inline void init() {
+              refresh_screen_size();
+              off::load_file();
+          }
+
+          inline void update() {
+              state.players.clear();
+              state.local = Player{};
+
+              dbg.module_base = off::module_base();
+              dbg.world_ptr_addr = off::world_ptr;
+              dbg.world_val = 0;
+              dbg.local_ped = 0;
+              dbg.list = 0;
+              dbg.count = 0;
+              dbg.world_ok = false;
+              dbg.vm_ok = false;
+
+              if (off::world_ptr != off::UNSET) {
+                  dbg.world_val = mem::read<uintptr_t>(off::world_ptr);
+                  dbg.world_ok = mem::valid(dbg.world_val);
+              }
+
+              if (!ready()) return;
+              refresh_screen_size();
+
+              const uintptr_t world = dbg.world_val;
+              if (!mem::valid(world)) return;
+
+              if (off::world_view_matrix != off::UNSET) {
+                  mem::read_raw(world + off::world_view_matrix, state.view_matrix, sizeof(state.view_matrix));
+                  dbg.vm_ok = (state.view_matrix[0] != 0.f || state.view_matrix[5] != 0.f);
+              }
+
+              if (off::camera_aim_angle != off::UNSET)
+                  mem::read_raw(off::camera_aim_angle, &state.camera_aim, sizeof(Vec3));
+              if (off::camera_position != off::UNSET)
+                  mem::read_raw(off::camera_position, &state.camera_pos, sizeof(Vec3));
+
+              uintptr_t local_ped = 0;
+              if (off::world_local_player != off::UNSET)
+                  local_ped = mem::read<uintptr_t>(world + off::world_local_player);
+              dbg.local_ped = local_ped;
+              if (mem::valid(local_ped)) state.local = read_player(local_ped);
+
+              uintptr_t list = 0;
+              if (off::world_player_list != off::UNSET)
+                  list = mem::read<uintptr_t>(world + off::world_player_list);
+              dbg.list = list;
+
+              int count = 0;
+              if (off::world_player_count != off::UNSET) count = mem::read<int>(world + off::world_player_count);
+              if (count < 0) count = 0;
+              if (count > 256) count = 256;
+              dbg.count = count;
+
+              if (mem::valid(list)) {
+                  for (int i = 0; i < count; ++i) {
+                      uintptr_t ped = mem::read<uintptr_t>(list + static_cast<uintptr_t>(i) * 8);
+                      if (!mem::valid(ped) || ped == local_ped) continue;
+                      Player p = read_player(ped);
+                      if (p.health <= 0.f) continue;
+                      state.players.push_back(p);
+                  }
+              }
+          }
+
+          }
+          '@
+
+          Set-Content -Path "src/features/esp.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+          #include <cmath>
+          #include <cstdio>
+          #include <imgui.h>
+          #include "../core/config.hpp"
+          #include "../core/offsets.hpp"
+          #include "../game/sdk.hpp"
+
+          namespace esp {
+
+          inline void draw() {
+              if (!cfg::esp.enabled) return;
+              if (!off::esp_ready()) return;
+
+              ImDrawList* dl = ImGui::GetBackgroundDrawList();
+              const float sw = game::state.screen_w;
+              const float sh = game::state.screen_h;
+              const game::Vec3 lp = game::state.local.pos;
+
+              for (const game::Player& p : game::state.players) {
+                  if (p.health <= 0.f) continue;
+
+                  float dx = p.pos.x - lp.x;
+                  float dy = p.pos.y - lp.y;
+                  float dz = p.pos.z - lp.z;
+                  float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                  if (cfg::esp.max_dist > 0.f && dist > cfg::esp.max_dist) continue;
+
+                  game::Vec3 head_w = p.bone_ws[0];
+                  if (head_w.x == 0.f && head_w.y == 0.f && head_w.z == 0.f) {
+                      head_w = p.pos;
+                      head_w.z += 1.7f;
+                  }
+
+                  game::Vec2 head{}, feet{};
+                  if (!game::world_to_screen(head_w, head, sw, sh)) continue;
+                  if (!game::world_to_screen(p.pos, feet, sw, sh)) continue;
+
+                  float h = feet.y - head.y;
+                  if (h < 4.f || h > sh * 1.5f) continue;
+                  float w = h * 0.45f;
+                  float x0 = head.x - w * 0.5f;
+                  float x1 = head.x + w * 0.5f;
+                  float y0 = head.y;
+                  float y1 = feet.y;
+
+                  bool friendly = cfg::esp.team_visible &&
+                                  game::state.local.team != 0 &&
+                                  p.team == game::state.local.team;
+                  const float* col = friendly ? cfg::esp.team_color : cfg::esp.color;
+                  ImU32 col32 = ImGui::GetColorU32(ImVec4(col[0], col[1], col[2], col[3]));
+
+                  if (cfg::esp.boxes)
+                      dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), col32, 0.f, 0, 1.5f);
+
+                  if (cfg::esp.health) {
+                      float pct = p.health / 200.f;
+                      if (pct < 0.f) pct = 0.f;
+                      if (pct > 1.f) pct = 1.f;
+                      dl->AddRectFilled(ImVec2(x0 - 6.f, y0), ImVec2(x0 - 2.f, y1), IM_COL32(0, 0, 0, 170));
+                      dl->AddRectFilled(ImVec2(x0 - 6.f, y1 - h * pct), ImVec2(x0 - 2.f, y1), IM_COL32(80, 220, 90, 220));
+                  }
+
+                  if (cfg::esp.distance) {
+                      char buf[32];
+                      snprintf(buf, sizeof(buf), "%.0fm", dist);
+                      ImVec2 ts = ImGui::CalcTextSize(buf);
+                      dl->AddText(ImVec2(head.x - ts.x * 0.5f, y1 + 2.f), col32, buf);
+                  }
+
+                  if (cfg::esp.names) {
+                      const char* nm = "player";
+                      ImVec2 ts = ImGui::CalcTextSize(nm);
+                      dl->AddText(ImVec2(head.x - ts.x * 0.5f, y0 - ts.y - 2.f), col32, nm);
+                  }
+
+                  if (cfg::esp.bones) {
+                      for (int b = 0; b < 3; ++b) {
+                          const game::Vec3& bw = p.bone_ws[b];
+                          if (bw.x == 0.f && bw.y == 0.f && bw.z == 0.f) continue;
+                          game::Vec2 bs{};
+                          if (!game::world_to_screen(bw, bs, sw, sh)) continue;
+                          dl->AddCircle(ImVec2(bs.x, bs.y), 3.f, col32, 8, 1.5f);
+                      }
+                  }
+              }
+          }
+
+          }
+          '@
+
+          Set-Content -Path "src/features/aim.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+          #include <windows.h>
+          #include <cmath>
+          #include <cstdlib>
+          #include "../core/config.hpp"
+          #include "../core/memory.hpp"
+          #include "../core/offsets.hpp"
+          #include "../game/sdk.hpp"
+
+          namespace aim {
+
+          inline game::Vec3 bone_fallback(const game::Player& p, int idx) {
+              game::Vec3 v = p.pos;
+              if (idx == 0) v.z += 1.7f;
+              else if (idx == 1) v.z += 1.2f;
+              else v.z += 0.6f;
+              return v;
+          }
+
+          inline game::Vec3 resolve_bone(const game::Player& p, int idx) {
+              game::Vec3 v = p.bone_ws[idx];
+              if (v.x == 0.f && v.y == 0.f && v.z == 0.f) v = bone_fallback(p, idx);
+              return v;
+          }
+
+          inline bool pick_target(game::Vec2& out_screen, game::Vec3& out_world, int& out_bone) {
+              const float sw = game::state.screen_w;
+              const float sh = game::state.screen_h;
+              const float cx = sw * 0.5f;
+              const float cy = sh * 0.5f;
+              const float fov_px = (cfg::aim.fov / 90.f) * (sh * 0.5f);
+              const float fov2 = fov_px * fov_px;
+
+              bool found = false;
+              float best_score = 1e18f;
+
+              for (const game::Player& p : game::state.players) {
+                  if (p.health <= 0.f) continue;
+
+                  for (int b = 0; b < 3; ++b) {
+                      if (cfg::aim.bone != 3 && b != cfg::aim.bone) continue;
+
+                      game::Vec3 wp = resolve_bone(p, b);
+                      game::Vec2 scr{};
+                      if (!game::world_to_screen(wp, scr, sw, sh)) continue;
+
+                      float dx = scr.x - cx;
+                      float dy = scr.y - cy;
+                      float d2 = dx * dx + dy * dy;
+                      if (d2 > fov2) continue;
+
+                      float score = d2;
+                      if (cfg::aim.target_mode == 1) {
+                          float wx = p.pos.x - game::state.local.pos.x;
+                          float wy = p.pos.y - game::state.local.pos.y;
+                          float wz = p.pos.z - game::state.local.pos.z;
+                          float wd = wx * wx + wy * wy + wz * wz;
+                          if (wd < 1.f || wd > 800.f * 800.f) continue;
+                          score = wd;
+                      }
+
+                      if (score < best_score) {
+                          best_score = score;
+                          out_screen = scr;
+                          out_world = wp;
+                          out_bone = b;
+                          found = true;
+                      }
+                  }
+              }
+              return found;
+          }
+
+          inline void update() {
+              if (!cfg::aim.enabled) return;
+              if (!off::aim_ready()) return;
+              if (!(GetAsyncKeyState(cfg::aim.key) & 0x8000)) return;
+
+              if (cfg::aim.hit_chance < 100) {
+                  if ((rand() % 100) >= cfg::aim.hit_chance) return;
+              }
+
+              game::Vec2 scr{};
+              game::Vec3 wp{};
+              int bone = 0;
+              if (!pick_target(scr, wp, bone)) return;
+
+              const game::Vec3 cam = game::state.camera_pos;
+              float dx = wp.x - cam.x;
+              float dy = wp.y - cam.y;
+              float dz = wp.z - cam.z;
+              float horiz = sqrtf(dx * dx + dy * dy);
+              if (horiz < 0.001f) return;
+
+              float pitch = atan2f(dz, horiz) * 57.2957795f;
+              float yaw   = atan2f(dy, dx)    * 57.2957795f;
+
+              if (cfg::aim.silent) {
+                  // stub: silent aim needs a fire/aim hook, value is computed but not applied
+                  (void)pitch;
+                  (void)yaw;
+                  return;
+              }
+
+              if (off::camera_aim_angle == off::UNSET) return;
+
+              game::Vec3 cur{};
+              if (!mem::read_raw(off::camera_aim_angle, &cur, sizeof(cur))) return;
+
+              float smooth = cfg::aim.smoothness;
+              if (smooth < 1.f) smooth = 1.f;
+
+              game::Vec3 ang{};
+              ang.x = cur.x + (pitch - cur.x) / smooth;
+              ang.y = cur.y + (yaw   - cur.y) / smooth;
+              ang.z = 0.f;
+
+              mem::write<game::Vec3>(off::camera_aim_angle, ang);
+          }
+
+          }
+          '@
+
+          Set-Content -Path "src/features/fly.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+          #include <windows.h>
+          #include <cmath>
+          #include "../core/config.hpp"
+          #include "../core/memory.hpp"
+          #include "../core/offsets.hpp"
+          #include "../game/sdk.hpp"
+
+          namespace fly {
+
+          inline void update() {
+              if (!cfg::fly.enabled) return;
+              if (!off::fly_ready()) return;
+              if (!(GetAsyncKeyState(cfg::fly.key) & 0x8000)) return;
+
+              const uintptr_t ped = game::state.local.ped;
+              if (!mem::valid(ped)) return;
+
+              float fx = 0.f, fy = 0.f, uz = 0.f;
+              if (GetAsyncKeyState('W') & 0x8000) fx += 1.f;
+              if (GetAsyncKeyState('S') & 0x8000) fx -= 1.f;
+              if (GetAsyncKeyState('D') & 0x8000) fy += 1.f;
+              if (GetAsyncKeyState('A') & 0x8000) fy -= 1.f;
+              if (GetAsyncKeyState(VK_SPACE)   & 0x8000) uz += 1.f;
+              if (GetAsyncKeyState(VK_LCONTROL) & 0x8000) uz -= 1.f;
+
+              if (fx == 0.f && fy == 0.f && uz == 0.f) return;
+
+              game::Vec3 pos{};
+              if (!mem::read_raw(ped + off::ped_position, &pos, sizeof(pos))) return;
+
+              const float yaw = game::state.camera_aim.y * 0.017453292f;
+              const float sy = sinf(yaw);
+              const float cy = cosf(yaw);
+
+              float mx = sy * fx + cy * fy;
+              float my = cy * fx - sy * fy;
+              float len = sqrtf(mx * mx + my * my);
+              if (len > 0.0001f) { mx /= len; my /= len; }
+
+              const float dt = 1.f / 60.f;
+              pos.x += mx * cfg::fly.speed * dt;
+              pos.y += my * cfg::fly.speed * dt;
+              pos.z += uz * cfg::fly.vertical * dt;
+
+              game::Vec3 zero{ 0.f, 0.f, 0.f };
+              mem::write<game::Vec3>(ped + off::ped_velocity, zero);
+              mem::write<game::Vec3>(ped + off::ped_position, pos);
+          }
+
+          }
+          '@
+
+          Set-Content -Path "src/features/clicker.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+          #include <windows.h>
+          #include "../core/config.hpp"
+
+          namespace clicker {
+
+          inline void update() {
+              if (!cfg::clicker.enabled) return;
+              if (!(GetAsyncKeyState(cfg::clicker.key) & 0x8000)) return;
+
+              if (cfg::clicker.only_when_focused) {
+                  HWND fg = GetForegroundWindow();
+                  DWORD pid = 0;
+                  GetWindowThreadProcessId(fg, &pid);
+                  if (pid != GetCurrentProcessId()) return;
+              }
+
+              int cps = cfg::clicker.cps;
+              if (cps < 1) cps = 1;
+              if (cps > 100) cps = 100;
+
+              static ULONGLONG last = 0;
+              ULONGLONG now = GetTickCount64();
+              ULONGLONG interval = static_cast<ULONGLONG>(1000 / cps);
+              if (last != 0 && now - last < interval) return;
+              last = now;
+
+              INPUT in{};
+              in.type = INPUT_MOUSE;
+              in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+              SendInput(1, &in, sizeof(in));
+              in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+              SendInput(1, &in, sizeof(in));
+          }
+
+          }
+          '@
+
+          Set-Content -Path "src/core/menu.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+          #include <imgui.h>
+          #include <string>
+          #include "../core/config.hpp"
+          #include "../core/offsets.hpp"
+          #include "../game/sdk.hpp"
+
+          namespace menu {
+
+          inline void status(bool ok) {
+              if (ok) return;
+              ImGui::TextColored(ImVec4(1.f, 0.35f, 0.35f, 1.f), "offsets not resolved");
+          }
+
+          inline void line_ok(const char* name, bool ok) {
+              ImVec4 c = ok ? ImVec4(0.4f, 1.f, 0.45f, 1.f) : ImVec4(1.f, 0.4f, 0.4f, 1.f);
+              ImGui::TextColored(c, "%-20s %s", name, ok ? "OK" : "--");
+          }
+
+          inline void draw(bool& open) {
+              if (!open) return;
+
+              ImGui::SetNextWindowSize(ImVec2(560.f, 500.f), ImGuiCond_FirstUseEver);
+              if (!ImGui::Begin("GTA5 RMP Cheat", &open)) {
+                  ImGui::End();
+                  return;
+              }
+
+              ImGui::Text("players: %d   screen: %.0fx%.0f",
+                          static_cast<int>(game::state.players.size()),
+                          game::state.screen_w, game::state.screen_h);
+              ImGui::Text("%s", off::g_status.c_str());
+              ImGui::Separator();
+
+              if (ImGui::BeginTabBar("tabs")) {
+                  if (ImGui::BeginTabItem("Aimbot")) {
+                      ImGui::Checkbox("Enable aimbot", &cfg::aim.enabled);
+                      ImGui::Checkbox("Silent aim (stub)", &cfg::aim.silent);
+                      const char* bones[] = { "Head", "Chest", "Legs", "Nearest to crosshair" };
+                      ImGui::Combo("Target bone", &cfg::aim.bone, bones, IM_ARRAYSIZE(bones));
+                      const char* modes[] = { "Closest to crosshair", "Closest to player" };
+                      ImGui::Combo("Target select", &cfg::aim.target_mode, modes, IM_ARRAYSIZE(modes));
+                      ImGui::SliderFloat("FOV", &cfg::aim.fov, 10.f, 180.f, "%.0f");
+                      ImGui::SliderInt("Hit chance", &cfg::aim.hit_chance, 1, 100, "%d%%");
+                      ImGui::SliderFloat("Smoothness", &cfg::aim.smoothness, 1.f, 30.f, "%.1f");
+                      ImGui::Checkbox("Visible only (needs trace)", &cfg::aim.visible_only);
+                      status(off::aim_ready());
+                      ImGui::EndTabItem();
+                  }
+                  if (ImGui::BeginTabItem("ESP")) {
+                      ImGui::Checkbox("Enable ESP", &cfg::esp.enabled);
+                      ImGui::Checkbox("Boxes", &cfg::esp.boxes);
+                      ImGui::Checkbox("Health bar", &cfg::esp.health);
+                      ImGui::Checkbox("Distance", &cfg::esp.distance);
+                      ImGui::Checkbox("Names (placeholder)", &cfg::esp.names);
+                      ImGui::Checkbox("Bones", &cfg::esp.bones);
+                      ImGui::SliderFloat("Max distance", &cfg::esp.max_dist, 50.f, 1000.f, "%.0f");
+                      ImGui::ColorEdit4("Box color", cfg::esp.color);
+                      ImGui::Checkbox("Team colors", &cfg::esp.team_visible);
+                      ImGui::ColorEdit4("Team color", cfg::esp.team_color);
+                      status(off::esp_ready());
+                      ImGui::EndTabItem();
+                  }
+                  if (ImGui::BeginTabItem("Fly")) {
+                      ImGui::Checkbox("Enable fly (hold Mouse5)", &cfg::fly.enabled);
+                      ImGui::SliderFloat("Speed", &cfg::fly.speed, 5.f, 100.f, "%.0f");
+                      ImGui::SliderFloat("Vertical", &cfg::fly.vertical, 5.f, 60.f, "%.0f");
+                      status(off::fly_ready());
+                      ImGui::EndTabItem();
+                  }
+                  if (ImGui::BeginTabItem("Clicker")) {
+                      ImGui::Checkbox("Enable clicker (hold Mouse4)", &cfg::clicker.enabled);
+                      ImGui::SliderInt("CPS", &cfg::clicker.cps, 1, 60, "%d");
+                      ImGui::Checkbox("Only when game focused", &cfg::clicker.only_when_focused);
+                      ImGui::TextDisabled("Clicker works WITHOUT offsets.");
+                      ImGui::EndTabItem();
+                  }
+                  if (ImGui::BeginTabItem("Debug")) {
+                      const game::Debug& d = game::dbg;
+                      ImGui::Text("GTA5.exe base: 0x%llX", static_cast<unsigned long long>(d.module_base));
+                      ImGui::Text("offsets.txt: %s", off::g_status.c_str());
+                      if (ImGui::Button("Reload offsets (F6)")) off::load_file();
+                      ImGui::Separator();
+                      ImGui::Text("world_ptr addr : 0x%llX", static_cast<unsigned long long>(d.world_ptr_addr));
+                      ImGui::Text("world value    : 0x%llX  (valid: %s)",
+                                  static_cast<unsigned long long>(d.world_val), d.world_ok ? "yes" : "NO");
+                      ImGui::Text("local ped      : 0x%llX", static_cast<unsigned long long>(d.local_ped));
+                      ImGui::Text("player list    : 0x%llX  count: %d",
+                                  static_cast<unsigned long long>(d.list), d.count);
+                      ImGui::Text("view matrix    : %s", d.vm_ok ? "readable" : "NOT readable");
+                      ImGui::Separator();
+                      line_ok("world_ptr",          off::world_ptr != off::UNSET);
+                      line_ok("world_local_player", off::world_local_player != off::UNSET);
+                      line_ok("world_player_list",  off::world_player_list != off::UNSET);
+                      line_ok("world_player_count", off::world_player_count != off::UNSET);
+                      line_ok("world_view_matrix",  off::world_view_matrix != off::UNSET);
+                      line_ok("ped_position",       off::ped_position != off::UNSET);
+                      line_ok("ped_health",         off::ped_health != off::UNSET);
+                      line_ok("ped_velocity",       off::ped_velocity != off::UNSET);
+                      line_ok("ped_bone_array",     off::ped_bone_array != off::UNSET);
+                      line_ok("ped_team",           off::ped_team != off::UNSET);
+                      line_ok("camera_aim_angle",   off::camera_aim_angle != off::UNSET);
+                      line_ok("camera_position",    off::camera_position != off::UNSET);
+                      line_ok("bone_head",          off::bone_head >= 0);
+                      ImGui::EndTabItem();
+                  }
+                  ImGui::EndTabBar();
+              }
+              ImGui::End();
+          }
+
+          }
+          '@
+
+          Set-Content -Path "src/core/render.hpp" -Encoding UTF8 -Value @'
+          #pragma once
+          #include <windows.h>
+          #include <d3d11.h>
+          #include <dxgi.h>
+          #include <imgui.h>
+          #include <imgui_impl_win32.h>
+          #include <imgui_impl_dx11.h>
+          #include <MinHook.h>
+          #include "../game/sdk.hpp"
+          #include "menu.hpp"
+          #include "../features/esp.hpp"
+          #include "../features/aim.hpp"
+          #include "../features/fly.hpp"
+          #include "../features/clicker.hpp"
+
+          // imgui_impl_win32.h keeps this declaration behind "#if 0" to avoid pulling <windows.h>;
+          // copy the documented forward declaration so we can call it from our wndproc hook.
+          extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+          namespace render {
+
+          using PresentFn = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT);
+          using ResizeBuffersFn = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+
+          inline PresentFn g_present_orig = nullptr;
+          inline ResizeBuffersFn g_resize_orig = nullptr;
+          inline WNDPROC g_wndproc_orig = nullptr;
+          inline ID3D11Device* g_device = nullptr;
+          inline ID3D11DeviceContext* g_ctx = nullptr;
+          inline ID3D11RenderTargetView* g_rtv = nullptr;
+          inline HWND g_hwnd = nullptr;
+          inline bool g_imgui_ready = false;
+          inline bool g_menu_open = false;
+
+          inline LRESULT CALLBACK wndproc_hook(HWND, UINT, WPARAM, LPARAM);
+          inline HRESULT __stdcall present_hook(IDXGISwapChain*, UINT, UINT);
+          inline HRESULT __stdcall resize_hook(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+
+          inline void apply_style() {
+              ImGuiStyle& s = ImGui::GetStyle();
+              s.WindowRounding = 6.f;
+              s.FrameRounding = 4.f;
+              s.GrabRounding = 4.f;
+              s.WindowPadding = ImVec2(10.f, 10.f);
+              s.Colors[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.07f, 0.09f, 0.95f);
+              s.Colors[ImGuiCol_TitleBg] = ImVec4(0.10f, 0.10f, 0.13f, 1.00f);
+              s.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.14f, 0.14f, 0.18f, 1.00f);
+              s.Colors[ImGuiCol_Header] = ImVec4(0.20f, 0.35f, 0.55f, 0.70f);
+              s.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.25f, 0.45f, 0.70f, 0.80f);
+          }
+
+          inline void create_rtv(IDXGISwapChain* swap) {
+              if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+              ID3D11Texture2D* back = nullptr;
+              if (SUCCEEDED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back) {
+                  g_device->CreateRenderTargetView(back, nullptr, &g_rtv);
+                  back->Release();
+              }
+          }
+
+          inline bool init_imgui(IDXGISwapChain* swap) {
+              if (g_imgui_ready) return true;
+
+              if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&g_device))) || !g_device)
+                  return false;
+              g_device->GetImmediateContext(&g_ctx);
+
+              DXGI_SWAP_CHAIN_DESC desc{};
+              if (FAILED(swap->GetDesc(&desc))) return false;
+              g_hwnd = desc.OutputWindow;
+              if (!g_hwnd) return false;
+
+              ImGui::CreateContext();
+              ImGuiIO& io = ImGui::GetIO();
+              io.IniFilename = nullptr;
+              io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+              apply_style();
+
+              ImGui_ImplWin32_Init(g_hwnd);
+              ImGui_ImplDX11_Init(g_device, g_ctx);
+
+              g_wndproc_orig = reinterpret_cast<WNDPROC>(
+                  SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&wndproc_hook)));
+
+              g_imgui_ready = true;
+              return true;
+          }
+
+          inline void on_present(IDXGISwapChain* swap) {
+              if (!init_imgui(swap)) return;
+              if (!g_rtv) create_rtv(swap);
+
+              ImGui_ImplDX11_NewFrame();
+              ImGui_ImplWin32_NewFrame();
+              ImGui::NewFrame();
+
+              game::update();
+              esp::draw();
+              aim::update();
+              fly::update();
+              clicker::update();
+              menu::draw(g_menu_open);
+
+              ImGui::EndFrame();
+              ImGui::Render();
+
+              if (g_rtv && g_ctx) {
+                  g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+                  ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+              }
+          }
+
+          inline LRESULT CALLBACK wndproc_hook(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+              if (msg == WM_KEYDOWN && wparam == VK_INSERT) {
+                  g_menu_open = !g_menu_open;
+                  return 0;
+              }
+              if (msg == WM_KEYDOWN && wparam == VK_F6) {
+                  off::load_file();
+                  return 0;
+              }
+
+              ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam);
+
+              if (g_menu_open) {
+                  ImGuiIO& io = ImGui::GetIO();
+                  if (io.WantCaptureMouse && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) return 1;
+                  if (io.WantCaptureKeyboard && (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR)) return 1;
+              }
+
+              if (g_wndproc_orig)
+                  return CallWindowProcW(g_wndproc_orig, hwnd, msg, wparam, lparam);
+              return DefWindowProcW(hwnd, msg, wparam, lparam);
+          }
+
+          inline HRESULT __stdcall present_hook(IDXGISwapChain* swap, UINT sync, UINT flags) {
+              __try {
+                  on_present(swap);
+              } __except (EXCEPTION_EXECUTE_HANDLER) {
+              }
+              return g_present_orig ? g_present_orig(swap, sync, flags) : swap->Present(sync, flags);
+          }
+
+          inline HRESULT __stdcall resize_hook(IDXGISwapChain* swap, UINT buffer_count, UINT width,
+                                              UINT height, DXGI_FORMAT format, UINT flags) {
+              if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+              return g_resize_orig ? g_resize_orig(swap, buffer_count, width, height, format, flags)
+                                   : swap->ResizeBuffers(buffer_count, width, height, format, flags);
+          }
+
+          inline bool init() {
+              WNDCLASSEXW wc{};
+              wc.cbSize = sizeof(wc);
+              wc.lpfnWndProc = DefWindowProcW;
+              wc.hInstance = GetModuleHandleW(nullptr);
+              wc.lpszClassName = L"rmp_cheat_dummy";
+              RegisterClassExW(&wc);
+
+              HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"rmp_cheat_dummy", WS_OVERLAPPEDWINDOW,
+                                          0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
+              if (!hwnd) return false;
+
+              DXGI_SWAP_CHAIN_DESC sd{};
+              sd.BufferCount = 1;
+              sd.BufferDesc.Width = 100;
+              sd.BufferDesc.Height = 100;
+              sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+              sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+              sd.OutputWindow = hwnd;
+              sd.SampleDesc.Count = 1;
+              sd.Windowed = TRUE;
+              sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+              IDXGISwapChain* swap = nullptr;
+              ID3D11Device* device = nullptr;
+              ID3D11DeviceContext* ctx = nullptr;
+              D3D_FEATURE_LEVEL got{};
+              const D3D_FEATURE_LEVEL req = D3D_FEATURE_LEVEL_11_0;
+
+              HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                                         &req, 1, D3D11_SDK_VERSION, &sd, &swap, &device, &got, &ctx);
+              if (FAILED(hr) || !swap) {
+                  hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+                                                     &req, 1, D3D11_SDK_VERSION, &sd, &swap, &device, &got, &ctx);
+              }
+              if (FAILED(hr) || !swap) {
+                  DestroyWindow(hwnd);
+                  return false;
+              }
+
+              void** vtbl = *reinterpret_cast<void***>(swap);
+              void* present_addr = vtbl[8];
+              void* resize_addr  = vtbl[13];
+
+              MH_STATUS st = MH_Initialize();
+              if (st == MH_OK || st == MH_ERROR_ALREADY_INITIALIZED) {
+                  if (MH_CreateHook(present_addr, reinterpret_cast<void*>(&present_hook),
+                                    reinterpret_cast<LPVOID*>(&g_present_orig)) == MH_OK) {
+                      MH_CreateHook(resize_addr, reinterpret_cast<void*>(&resize_hook),
+                                    reinterpret_cast<LPVOID*>(&g_resize_orig));
+                      MH_EnableHook(MH_ALL_HOOKS);
+                  }
+              }
+
+              if (ctx) ctx->Release();
+              if (swap) swap->Release();
+              if (device) device->Release();
+              DestroyWindow(hwnd);
+              return true;
+          }
+
+          }
+          '@
+
+      - name: Validate sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bad = Get-ChildItem -Path src -Recurse -File -Include *.hpp,*.cpp |
+                 Select-String -Pattern '^\s*"[^"]+"\s*$'
+          if ($bad) {
+            $bad | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+            throw "source line missing #include"
+          }
+          if (-not (Select-String -Path "src/core/render.hpp" -Pattern 'ImGui_ImplWin32_WndProcHandler' -Quiet)) {
+            throw "render.hpp missing ImGui_ImplWin32_WndProcHandler declaration"
+          }
+          Write-Host "sources ok"
+
+      - name: Download deps
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Fetch-Repo([string]$Url, [string]$Dest) {
+            $name = ($Dest -replace '[\\/]', '_')
+            $zip  = Join-Path $env:RUNNER_TEMP ($name + ".zip")
+            $tmp  = Join-Path $env:RUNNER_TEMP ($name + "_x")
+            if (Test-Path $zip) { Remove-Item -Force $zip }
+            if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+            Write-Host "Downloading $Url"
+            Invoke-WebRequest -Uri $Url -OutFile $zip -UseBasicParsing
+            Expand-Archive -Path $zip -DestinationPath $tmp -Force
+            $inner = Get-ChildItem -Path $tmp -Directory | Select-Object -First 1
+            if (Test-Path $Dest) { Remove-Item -Recurse -Force $Dest }
+            if ($null -ne $inner) { Move-Item -Path $inner.FullName -Destination $Dest }
+            else { Move-Item -Path $tmp -Destination $Dest }
+            Write-Host "OK -> $Dest"
+          }
+
+          Fetch-Repo "https://github.com/ocornut/imgui/archive/refs/heads/master.zip" "exterior/imgui"
+          Fetch-Repo "https://github.com/TsudaKageyu/minhook/archive/refs/heads/master.zip" "exterior/minhook"
+
+          if (-not (Test-Path "exterior/imgui/imgui.h")) { throw "imgui missing" }
+          if (-not (Test-Path "exterior/minhook/include/MinHook.h")) { throw "minhook missing" }
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release .
+          if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
+          cmake --build build
+          if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
+          if (-not (Test-Path "build/gta5rmp_cheat.dll")) { throw "dll not found in build/" }
+          Write-Host "DLL ready: build/gta5rmp_cheat.dll"
+
+      - name: Write offsets template
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Content -Path "build/offsets.txt" -Encoding UTF8 -Value @'
+          # GTA5 RMP cheat offsets
+          # Keep this file NEXT TO gta5rmp_cheat.dll. Press F6 in game to reload. No rebuild needed.
+          #
+          # world_ptr / camera_aim_angle / camera_position  = MODULE-RELATIVE  (GTA5.exe base + value)
+          # world_local_player / world_player_list / ...   = struct-relative (used as-is)
+          # bone_*                                          = bone index, -1 = not resolved
+          #
+          # All values are 0 by default = feature stays OFF. You must fill them for YOUR GTA5.exe build.
+          # Find your build: right click GTA5.exe -> Properties -> Details -> File version (e.g. 1.0.3258.0)
+          #                  then search a public GTA5 offset dump for that exact build number.
+
+          world_ptr=0x0
+          world_local_player=0x0
+          world_player_list=0x0
+          world_player_count=0x0
+          world_view_matrix=0x0
+
+          ped_position=0x0
+          ped_velocity=0x0
+          ped_health=0x0
+          ped_bone_array=0x0
+          ped_team=0x0
+          local_ped_ctrl=0x0
+
+          camera_aim_angle=0x0
+          camera_position=0x0
+
+          bone_head=-1
+          bone_chest=-1
+          bone_pelvis=-1
+          bone_foot_l=-1
+          '@
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: gta5rmp_cheat_dll
+          path: |
+            build/gta5rmp_cheat.dll
+            build/offsets.txt
+          if-no-files-found: error
